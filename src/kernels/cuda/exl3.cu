@@ -1496,7 +1496,7 @@ __global__ void __launch_bounds__(kCols) win_down_red_kernel(const KWin a) {
 
 // ---------------------------------------------------------------- a mixed-precision layer's experts (MixedLayouts)
 // Each expert's layout by its class (the class whose VRAM range holds its blob), each part's K picked per block - the
-// same arithmetic as the one-layout kernels above for an expert of that K.  K 1-4 (K2 2, 4, 6, 8).
+// same arithmetic as the one-layout kernels above for an expert of that K.  K 1-6 (K2 2, 4, 6, 8, 10, 12).
 struct KMix {   // (compact: 32 classes in ~1.8 KB of kernel arguments - a blob's offsets fit 32 bits)
     int n;
     unsigned long long lo[kMaxClasses], hi[kMaxClasses];
@@ -1528,9 +1528,11 @@ union MixSmem {
     BlockSmem<4> k2;
     BlockSmem<6> k3;
     BlockSmem<8> k4;
+    BlockSmem<10> k5;
+    BlockSmem<12> k6;
 };
 __device__ __forceinline__ float* mix_out(int k2, MixSmem& u) {
-    return k2 == 2 ? u.k1.out : k2 == 4 ? u.k2.out : k2 == 6 ? u.k3.out : u.k4.out;
+    return k2 == 2 ? u.k1.out : k2 == 4 ? u.k2.out : k2 == 6 ? u.k3.out : k2 == 8 ? u.k4.out : k2 == 10 ? u.k5.out : u.k6.out;
 }
 // (the token and the window kernels inline it each their own way: their bits agree because the HIP build fuses
 // multiply-adds only where the source writes them - CMakeLists.txt, -ffp-contract=on for this file)
@@ -1541,7 +1543,9 @@ __device__ __forceinline__ void mix_gemv(int k2, const uint32_t* tr, int ld, int
     case 2: block_gemv<2, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k1); break;
     case 4: block_gemv<4, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k2); break;
     case 6: block_gemv<6, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k3); break;
-    default: block_gemv<8, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k4); break;
+    case 8: block_gemv<8, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k4); break;
+    case 10: block_gemv<10, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k5); break;
+    default: block_gemv<12, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k6); break;
     }
 }
 
@@ -3105,7 +3109,7 @@ __global__ void __launch_bounds__(kThreads) wmma_set_mix_kernel(SetArgs a, KMix 
 #if defined(EXL3_WMMA_RDNA4)
     __shared__ __align__(16) Rdna4Smem<NR> sm;
 #else
-    __shared__ __align__(16) WmmaSmem<8, NR> sm;
+    __shared__ __align__(16) WmmaSmem<12, NR> sm;
 #endif
     __shared__ float gate[NR * kCols];
     const int e = blockIdx.z, g = blockIdx.y;
@@ -3121,10 +3125,12 @@ __global__ void __launch_bounds__(kThreads) wmma_set_mix_kernel(SetArgs a, KMix 
         const uint32_t* tr = (const uint32_t*) (blob + mx.tr[c][r]);
         const uint16_t* suh = (const uint16_t*) (blob + mx.suh[c][r]);
         switch (mx.k2[c][r]) {
-        case 2: block_gemm_w<2, cb, 8, NR>(tr, ld, g * 8, 0, k1, in, suh, nc, sm); break;
-        case 4: block_gemm_w<4, cb, 8, NR>(tr, ld, g * 8, 0, k1, in, suh, nc, sm); break;
-        case 6: block_gemm_w<6, cb, 8, NR>(tr, ld, g * 8, 0, k1, in, suh, nc, sm); break;
-        default: block_gemm_w<8, cb, 8, NR>(tr, ld, g * 8, 0, k1, in, suh, nc, sm); break;
+        case 2: block_gemm_w<2, cb, 12, NR>(tr, ld, g * 8, 0, k1, in, suh, nc, sm); break;
+        case 4: block_gemm_w<4, cb, 12, NR>(tr, ld, g * 8, 0, k1, in, suh, nc, sm); break;
+        case 6: block_gemm_w<6, cb, 12, NR>(tr, ld, g * 8, 0, k1, in, suh, nc, sm); break;
+        case 8: block_gemm_w<8, cb, 12, NR>(tr, ld, g * 8, 0, k1, in, suh, nc, sm); break;
+        case 10: block_gemm_w<10, cb, 12, NR>(tr, ld, g * 8, 0, k1, in, suh, nc, sm); break;
+        default: block_gemm_w<12, cb, 12, NR>(tr, ld, g * 8, 0, k1, in, suh, nc, sm); break;
         }
         return sm.out;
     };
@@ -4026,14 +4032,15 @@ static bool mix_launch(const MixedLayouts& mx, F&& f) {
 bool mixed_supported(const ExpertLayout& lay) {
     if (lay.fmt != 0 || lay.cb < 0 || lay.cb > 2) return false;
     for (int r = 0; r < 3; ++r)
-        if (lay.k2[r] != 2 && lay.k2[r] != 4 && lay.k2[r] != 6 && lay.k2[r] != 8) return false;
+        if (lay.k2[r] != 2 && lay.k2[r] != 4 && lay.k2[r] != 6 && lay.k2[r] != 8 && lay.k2[r] != 10 && lay.k2[r] != 12)
+            return false;
     return true;
 }
 static bool mixed_ok(const MixedLayouts& mx, const char* what) {
     bool ok = mx.n >= 1 && mx.n <= kMaxClasses;
     for (int c = 0; ok && c < mx.n; ++c) ok = mixed_supported(mx.lay[c]) && mx.lay[c].cb == mx.lay[0].cb;
     if (!ok) {
-        std::fprintf(stderr, "exl3 %s: a mixed layer's classes not covered (K 1-4, one codebook)\n", what);
+        std::fprintf(stderr, "exl3 %s: a mixed layer's classes not covered (K 1-6, one codebook)\n", what);
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
     }
     return ok;

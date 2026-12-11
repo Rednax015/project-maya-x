@@ -106,7 +106,7 @@ struct ExpertLayout {
 /// A mixed-precision quant's layer (the experts of one layer at different K, gate / up / down of one expert
 /// too): its experts in classes, class c's blobs in VRAM within [lo[c], hi[c]) with the layout lay[c].  n == 0: one
 /// layout for the layer (the args' lay), as before.  The kernels pick each expert's class by its blob's address; a
-/// class's K: 1-4 (K2 2, 4, 6, 8), mul1 (cb 2).
+/// class's K: 1-6 (K2 2, 4, 6, 8, 10, 12), mul1 (cb 2).
 constexpr int kMaxClasses = 32;
 struct MixedLayouts {
     int n = 0;
