@@ -608,7 +608,8 @@ DRAFTS = ("mtp", "dflash2")                        # the setup's drafting choice
 DS4 = "DeepSeek-V4.1-Flash-1017"
 DS4_EXE = BUILD / ("maya-ds4.exe" if WIN else "maya-ds4")
 DS4_MANIFEST = ROOT / "tools" / "ds4" / "download.json"
-DS4_PACK_TOOLS = ("tools/ds4/pack.py", "tools/ds4/engram_hash.py", "tools/ds4/st.py", "tools/ds4/chat_template.jinja")
+DS4_PACK_TOOLS = ("tools/ds4/pack.py", "tools/ds4/fp8_dense.py", "tools/ds4/engram_hash.py", "tools/ds4/st.py",
+                  "tools/ds4/chat_template.jinja")
 DS4_MIN_CC = 70                                    # (V100 on: the experts' kernels before sm_80 since v1.1.20)
 # ... or unsloth's GGUFs (tools/ds4/download_gguf.json, packed by tools/ds4/pack_gguf.py): dense weights BF16 (UD-Q8_K_XL)
 # or Q8_0 (UD-Q4_K_XL), routed experts MXFP4, read in place - the experts VRAM does not hold come from RAM or, through
@@ -5224,15 +5225,16 @@ EXL3_GGUF = "maya-exl3.gguf"                       # what tools/exl3_pack.py wri
 # ---- an EXL3 folder of the user's own (--model-dir): GLM-5.3-Flash's or MiniMax-M3.1-Flash's, any bits, checked from its
 # own index and config, never from the pinned download lists
 def exl3_folder_family(path) -> str | None:
-    """"glm" or "minimax" for a folder holding an EXL3 quant of GLM-5.3-Flash or MiniMax-M3.1-Flash (its config.json:
-    model_type and quantization_config), else None."""
+    """"glm", "minimax", or "deepseek" for a folder holding an EXL3 quant of GLM-5.3-Flash, MiniMax-M3.1-Flash, or
+    DeepSeek-V4.1-Flash-1017 (its config.json: model_type and quantization_config), else None."""
     try:
         conf = json.loads((Path(path).expanduser() / "config.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
-    if not isinstance(conf, dict) or (conf.get("quantization_config") or {}).get("quant_method") != "exl3":
+    if not isinstance(conf, dict) or (conf.get("quantization_config") or {}).get("quant_method") not in (
+            "exl3", "deepseek_v41_exl3"):
         return None
-    return {"glm5_next": "glm", "minimax_m3_vl": "minimax"}.get(conf.get("model_type"))
+    return {"glm5_next": "glm", "minimax_m3_vl": "minimax", "deepseek_v41": "deepseek"}.get(conf.get("model_type"))
 
 
 def qwen4_family(where) -> str | None:
@@ -9478,9 +9480,12 @@ def ds4_vision_step(a, pc: dict, d: Path, mmproj: bool = False, v: Path | None =
 
 
 def choose_ds4_quant(a, prev: dict) -> str:
-    """--ds4-quant, else the one set up before, else asked (the GGUF at Q8 recommended)."""
+    """--ds4-quant, else "exl3" when --model-dir already points at a DeepSeek EXL3 folder, else the one set up before,
+    else asked (the GGUF at Q8 recommended)."""
     if getattr(a, "ds4_quant", None):
         return ds4_abl_recommended(getattr(a, "backend", None) == "hip") if a.ds4_quant == DS4_ABL_ALIAS else a.ds4_quant
+    if getattr(a, "model_dir", None) and exl3_folder_family(a.model_dir) == "deepseek":
+        return "exl3"
     hip = getattr(a, "backend", None) == "hip"
     maya = [k for k in DS4_MAYA if ds4_maya_published(k)]
     # the EXL3 quants where they run: NVIDIA V100 or newer (compute capability 7.0+), and AMD (as GLM's EXL3 quants
@@ -9913,6 +9918,91 @@ def ds4_link_engram(d: Path, m: dict, models: Path, prev: dict):
             break
 
 
+def ds4_own_dir(a, quant: str, prev: dict | None = None) -> Path | None:
+    """The folder --model-dir names (or an existing own-EXL3 config's model_dir on a re-run without --model-dir) when
+    it holds an EXL3 quant of DeepSeek-V4.1 that is not one of the pinned manifests (e.g. 0xSero 2.7bpw): taken as it
+    is, whole by its own index, nothing downloaded."""
+    if quant not in DS4_EXL3:
+        return None
+    model_dir = getattr(a, "model_dir", None)
+    if not model_dir and prev:
+        inst = prev.get("installer") or {}
+        if inst.get("family") == "deepseek" and inst.get("ds4_quant", "exl3") == quant and inst.get("model_dir"):
+            cand = inst["model_dir"]
+            if inst.get("own_exl3") or exl3_folder_family(cand) == "deepseek":
+                model_dir = cand
+    if not model_dir or exl3_folder_family(model_dir) != "deepseek":
+        return None
+    d = Path(model_dir).expanduser().resolve()
+    index = d / "model.safetensors.index.json"
+    try:
+        names = set(json.loads(index.read_text(encoding="utf-8-sig"))["weight_map"].values())
+        size = index.stat().st_size
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+    for q in DS4_EXL3.values():
+        man = read_json(q["manifest"])
+        pfiles = man.get("files") or {}
+        pshards = {n for n in pfiles if n.endswith(".safetensors")}
+        if names == pshards and size == (pfiles.get("model.safetensors.index.json") or [None])[0]:
+            return None
+    return d
+
+
+def ds4_shard_has_engram(path: Path) -> bool:
+    """True when a .safetensors header holds any `.engram.embed.weight` tensor."""
+    try:
+        with path.open("rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            head = json.loads(f.read(n)) if n < 1 << 30 else {}
+        return any(".engram.embed.weight" in k for k in head if k != "__metadata__")
+    except (OSError, struct.error, ValueError):
+        return False
+
+
+def ds4_own_memory_gb(d: Path) -> float:
+    """Approximate VRAM + RAM footprint (GB) of a user's own DeepSeek EXL3 folder, excluding the Engram table shards
+    (which stay on disk)."""
+    eg = {"model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"}
+    gb = 0.0
+    for p in d.glob("*.safetensors"):
+        if p.name in eg or (p.stat().st_size > 80e9 and ds4_shard_has_engram(p)):
+            continue
+        gb += p.stat().st_size / 1e9
+    return gb if gb > 10.0 else float(DS4_EXL3["exl3"]["memory_gb"])
+
+
+def ds4_own_step(d: Path, models: Path, prev: dict) -> list:
+    """The files of a DeepSeek-V4.1 EXL3 folder of the user's own (ds4_own_dir): validates safetensors headers, checks
+    for Engram tables (linking from another local DeepSeek folder if absent), and converts any remaining trunk FP8
+    dense weights to Q8_0 (maya-dense-bf16.safetensors)."""
+    step(5, f"the model ({DS4}, the EXL3 files in your folder)")
+    files = exl3_folder_files(d, ("config.json", "tokenizer.json"))
+    conf = read_json(d / "config.json")
+    method = (conf.get("quantization_config") or {}).get("quant_method")
+    if conf.get("model_type") != "deepseek_v41" or method not in ("exl3", "deepseek_v41_exl3"):
+        fail(f"{d / 'config.json'}: a {conf.get('model_type')!r} model quantized as {method!r}, not {DS4} in EXL3")
+    if not any(ds4_shard_has_engram(f) for f in files if f.suffix == ".safetensors"):
+        ds4_link_engram(d, ds4_model("exl3"), models, prev)
+        files = exl3_folder_files(d, ("config.json", "tokenizer.json"))
+        if not any(ds4_shard_has_engram(f) for f in files if f.suffix == ".safetensors"):
+            fail(f"{d}: missing FP8 Engram tables (layers.*.engram.embed.weight)",
+                 "put model-00047-of-00048.safetensors and model-00048-of-00048.safetensors from "
+                 "deepseek-ai/DeepSeek-V4.1-Flash-1017 into this folder and re-run setup")
+    if not (d / "maya-dense-bf16.safetensors").is_file():
+        if not os.access(d, os.W_OK):
+            fail(f"{d} is not writable: Maya needs to write maya-dense-bf16.safetensors and maya-ds4/ inside it")
+        say("  Checking for trunk FP8 dense weights (converting to Q8_0 if any) ...")
+        run([sys.executable, str(ROOT / "tools" / "ds4" / "fp8_dense.py"), "--model", str(d), "--q8"])
+        if (d / "maya-dense-bf16.safetensors").is_file():
+            files.append(d / "maya-dense-bf16.safetensors")
+    ok(f"{DS4}: {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
+    if rotational(d):
+        warn(f"{d} is on a spinning hard disk: the engine reads the Engram tables from it for every token - use an "
+             "NVMe SSD")
+    return files
+
+
 def ds4_model_step(a, d: Path, m: dict, announce: bool = True):
     """The model's files in d (downloaded when they are not there): their list, or None when nothing was
     downloaded.  announce=False: the step heading was printed already."""
@@ -9934,7 +10024,7 @@ def ds4_model_step(a, d: Path, m: dict, announce: bool = True):
         return files
     conf = read_json(d / "config.json")
     method = (conf.get("quantization_config") or {}).get("quant_method")
-    if conf.get("model_type") != "deepseek_v41" or method != "exl3":
+    if conf.get("model_type") != "deepseek_v41" or method not in ("exl3", "deepseek_v41_exl3"):
         fail(f"{d / 'config.json'}: a {conf.get('model_type')!r} model quantized as {method!r}, not {DS4} in EXL3 "
              "(deepseek_v41, exl3)")
     ok(f"{DS4}: {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
@@ -10010,7 +10100,7 @@ def ds4_config_path(pc: dict, quant: str) -> Path:
 
 
 def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
-                     quant: str = "exl3", vision: bool | None = None) -> Path:
+                     quant: str = "exl3", vision: bool | None = None, own_exl3: bool = False) -> Path:
     """maya-ds4.json and run-maya-ds4.sh (a second quant beside it: a config of its own - ds4_config_path).  A setup
     again keeps what the config before says that this one does not ask: the engine settings below, the thinking level
     and sampling, where the server listens and its key - a quant's first config beside another's takes them from that
@@ -10102,7 +10192,8 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {"family": "deepseek", "models_dir": str(models), "quant": DS4, "ds4_quant": quant,
-                        "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+                        "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
+                        **({"own_exl3": True} if own_exl3 else {})}
     cal = saved_calibration(cfg, any_context=True)     # --tp and the CPU threads tuned on this PC for this quant before
     if cal is not None and isinstance(cal.get("args"), dict):
         had = [f for f in CAL4.KEYS if f in (old.get("args") or [])[:-1] and   # (the config before's own values win,
@@ -10135,57 +10226,66 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     gguf = quant not in DS4_EXL3
+    own_exl3 = ds4_own_dir(a, quant, prev)
     a.gpus_before = prev.get("gpu")                    # (the GPU question's default: this config's GPUs)
     pc = check_pc(a, "deepseek", gguf, quant)          # 1
     step(2, "your choices")                            # 2
-    ok(f"files: {Q.shown('deepseek', quant)}" + (" (Maya's quant)" if quant in DS4_MAYA else
+    ok(f"files: {DS4} (your own EXL3 folder)" if own_exl3 else
+       f"files: {Q.shown('deepseek', quant)}" + (" (Maya's quant)" if quant in DS4_MAYA else
                                                  " (a gated repo: your Hugging Face token)" if quant in DS4_ABL else
                                                  " (unsloth's GGUF)" if gguf else
                                                  f" ({DS4_EXL3[quant]['by']}'s EXL3 quant at {DS4_EXL3[quant]['bits']} bits)"))
     vram = sum(g.get("vram_gb", 0) for g in pc["gpus"])
     par = getattr(a, "parallel", None) or int(flag_value(prev_args, "--parallel") or 1)   # (--parallel: kept)
-    rec = ds4_recommended_context(vram, mem_gb()[0], ds4_memory_gb(quant), len(pc["gpus"]), par)
+    mem_need = ds4_own_memory_gb(own_exl3) if own_exl3 else ds4_memory_gb(quant)
+    rec = ds4_recommended_context(vram, mem_gb()[0], mem_need, len(pc["gpus"]), par)
     ctx = choose_context(a, prev_ctx, DS4_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
        (f", for each of {par} conversations at once (--parallel)" if par > 1 else ""))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
-    d = ds4_dir(a, models, prev, quant)
+    d = own_exl3 if own_exl3 else ds4_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a, PY_PACKAGES + ["tokenizers"])   # 3 (the pack's Engram token map normalizes with it)
     meta = build_step(a, pc, llama, "maya-ds4")      # 4
     mixed_builds(a, pc, llama, "maya-ds4")           # (an NVIDIA card beside an AMD GPU: its engine too)
-    m = ds4_gguf_model(quant) if gguf else ds4_model(quant)
-    if not gguf:                                       # (the Engram tables from the other EXL3 quant's folder)
-        ds4_link_engram(d, m, models, prev)
-    old = ds4_earlier(m, d) if gguf else None          # (an earlier layout of the files, whole: used as it is)
-    upgrade = ds4_upgrade_from(m, d) if gguf else None   # (Maya-XS v1 whole: v2 is downloaded, the old model files go last)
-    if upgrade and not ds4_upgrade_wanted(a, m, d):    # (kept: the earlier layout used as it is, as ds4_earlier's)
-        old, upgrade = dict(upgrade, engram=None, layout="earlier"), None
-    if upgrade:
-        ds4_upgrade_note(m, d)
-    shared = None
-    look = gguf and old is None and quant not in DS4_ABL and quant != "maya-xs"
-    if look:                                           # (its checks of the other model's tables print under the heading)
-        step(5, f"the model ({DS4})")
-        shared = ds4_shared_tables(quant, d, models, m)
-    if shared:                                         # (the same Q6_K tables are there: unsloth's UD-IQ3_S <-> Maya's)
-        ok(f"{shared['what']}: {(m['download_gb'] - shared['model']['download_gb']):.0f} GB less to download")
-        m = shared["model"]
-    # every DeepSeek quant takes its n-gram tables from Maya's repo (Q6_K): unsloth's own table shard is left out unless
-    # it is there whole already (nothing is downloaded twice), Maya-XS's tables are not among its model shards
-    own_table = ds4_own_table(quant) if gguf and old is None and not shared and quant not in DS4_ABL + DS4_MAYA else None
-    if own_table and own_table in m["files"] and not (
-            (d / own_table).is_file() and (d / own_table).stat().st_size == m["files"][own_table]):
-        m = ds4_trim_files(m, [own_table])
+    if own_exl3:
+        m = {}
+        old = upgrade = shared = own_table = None
+        tabled = False
+        files = ds4_own_step(d, models, prev)        # 5 (local third-party EXL3 folder, no download)
     else:
-        own_table = None
-    tabled = gguf and old is None and bool(own_table or quant == "maya-xs" or (quant in DS4_ABL and m.get("table")))
-    if tabled and not ds4_abl_engram_there(d, models):  # (the tables follow: room for them too)
-        m = dict(m, also_gb=ds4_abl_engram_gb(), also_what="Maya's Q6_K n-gram tables, downloaded after it")
-    files = ds4_model_step(a, d, old or m, announce=not look)             # 5
-    if files is None:
-        return None
+        m = ds4_gguf_model(quant) if gguf else ds4_model(quant)
+        if not gguf:                                       # (the Engram tables from the other EXL3 quant's folder)
+            ds4_link_engram(d, m, models, prev)
+        old = ds4_earlier(m, d) if gguf else None          # (an earlier layout of the files, whole: used as it is)
+        upgrade = ds4_upgrade_from(m, d) if gguf else None   # (Maya-XS v1 whole: v2 is downloaded, the old model files go last)
+        if upgrade and not ds4_upgrade_wanted(a, m, d):    # (kept: the earlier layout used as it is, as ds4_earlier's)
+            old, upgrade = dict(upgrade, engram=None, layout="earlier"), None
+        if upgrade:
+            ds4_upgrade_note(m, d)
+        shared = None
+        look = gguf and old is None and quant not in DS4_ABL and quant != "maya-xs"
+        if look:                                           # (its checks of the other model's tables print under the heading)
+            step(5, f"the model ({DS4})")
+            shared = ds4_shared_tables(quant, d, models, m)
+        if shared:                                         # (the same Q6_K tables are there: unsloth's UD-IQ3_S <-> Maya's)
+            ok(f"{shared['what']}: {(m['download_gb'] - shared['model']['download_gb']):.0f} GB less to download")
+            m = shared["model"]
+        # every DeepSeek quant takes its n-gram tables from Maya's repo (Q6_K): unsloth's own table shard is left out unless
+        # it is there whole already (nothing is downloaded twice), Maya-XS's tables are not among its model shards
+        own_table = ds4_own_table(quant) if gguf and old is None and not shared and quant not in DS4_ABL + DS4_MAYA else None
+        if own_table and own_table in m["files"] and not (
+                (d / own_table).is_file() and (d / own_table).stat().st_size == m["files"][own_table]):
+            m = ds4_trim_files(m, [own_table])
+        else:
+            own_table = None
+        tabled = gguf and old is None and bool(own_table or quant == "maya-xs" or (quant in DS4_ABL and m.get("table")))
+        if tabled and not ds4_abl_engram_there(d, models):  # (the tables follow: room for them too)
+            m = dict(m, also_gb=ds4_abl_engram_gb(), also_what="Maya's Q6_K n-gram tables, downloaded after it")
+        files = ds4_model_step(a, d, old or m, announce=not look)             # 5
+        if files is None:
+            return None
     if gguf and old is None and not upgrade:
         ds4_unused(m, d)
     engram = old and old["engram"]                     # (v1.1.16's Maya-S: its Engram tables beside it)
@@ -10202,7 +10302,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     drafter = gguf and ds4_drafter_step(a, d.parent / "dspark", quant)   # (the EXL3 quant has its own)
     own = ds4_quant_drafter(quant) if gguf else None   # (Maya-XS: its own drafter beside the shared one)
     dj = d.parent / "dspark" / own["json"] if own is not None and drafter else None
-    tower = None if gguf or a.no_vision else DS4_EXL3[quant].get("tower")   # (DeepSeek's BF16 tower for the quant's own)
+    tower = None if gguf or own_exl3 or a.no_vision else DS4_EXL3[quant].get("tower")   # (DeepSeek's BF16 tower for the quant's own)
     vdir = ds4_vision_dir(d, models) if gguf else ds4_exl3_vision_dir(models) if tower else None
     pack = ds4_pack_step(a, d, gguf, engram=engram, files=files, drafter=dj, without=without,
                          vision_dir=vdir if gguf or vdir is not None and (vdir / "vision.bin").is_file() else None)   # 6
@@ -10231,7 +10331,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
         ds4_upgrade_drop(upgrade, m, d)
     if gguf:                                           # (an earlier layout's copy of the shared tables: one copy, #777)
         ds4_table_dupes(pack, d)
-    cfg_path = write_config_ds4(a, pc, meta, pack, ctx, models, d, quant, vision)   # 8
+    cfg_path = write_config_ds4(a, pc, meta, pack, ctx, models, d, quant, vision, own_exl3=bool(own_exl3))   # 8
     ablate_step(cfg_path, "deepseek", models, a)
     if (drafter or not gguf) and CDS.has_drafter(read_json(cfg_path)):
         how = drafting_choice(a, "The DSpark drafter", "10-30")
@@ -14961,7 +15061,7 @@ def main() -> int:
         ik2 = not q4 and (a.model == IK2 or (a.backend == "intel" and not a.model))   # (Inkling-2-Mini's preview: its
                                                        #  refusals, or this PC's card; the Intel backend's model)
         ds4 = not q4 and not hy4 and not ik2 and \
-            (a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None)
+            (a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) in (None, "deepseek"))
         if a.backend == "intel" and a.model == INTEL_GLM_QUANT:   # (its --model-dir is GLM-5.3-Flash's folder)
             ds4 = False
         quant = choose_ds4_quant(a, prev) if ds4 else None
