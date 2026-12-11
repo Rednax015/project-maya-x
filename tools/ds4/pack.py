@@ -283,8 +283,8 @@ def main() -> int:
             h = json.loads(f.read(n))
         for k, v in h.items():
             if k != "__metadata__":
-                a, b = v["data_offsets"]
-                st.t[k] = (dense.name, v["dtype"], tuple(v["shape"]), 8 + n + a, b - a)
+                lo, hi = v["data_offsets"]
+                st.t[k] = (dense.name, v["dtype"], tuple(v["shape"]), 8 + n + lo, hi - lo)
                 if k.endswith(".weight"):
                     st.t.pop(k[:-len(".weight")] + ".scale", None)
                 if ".attn.wo_a.slice.0.weight" in k:
