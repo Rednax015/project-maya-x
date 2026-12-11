@@ -84,12 +84,19 @@ def main() -> int:
     t = json.loads((model / "config.json").read_text())["text_config"]
     groups = int(t.get("o_groups", 0))
     st = SafeTensors(model)
+    # If a quant left the DSpark drafter's routed experts in raw FP8 (no EXL3 drafter), skip all mtp.* tensors so we
+    # only convert the trunk's dense FP8 matrices (pack.py omits raw-FP8 mtp.* too).
+    mtp_fp8 = any(k.startswith("mtp.") and ".ffn.experts." in k and v[1] == "F8_E4M3" for k, v in st.t.items())
     jobs = []   # (out name, source name, row range or None)
     for name, (fn, dt, shape, off, nb) in st.t.items():
         if fn == OUT or dt != "F8_E4M3" or not name.endswith(".weight") or name.startswith("vision.") or \
                 ".engram.embed." in name:   # (the Engram tables: the engine reads them as they are)
             continue
+        if mtp_fp8 and name.startswith("mtp."):
+            continue
         base = name[:-len(".weight")]
+        if st.has(base + ".trellis"):   # (already quantized as EXL3; e.g. Engram shard 47/48 beside an EXL3 copy)
+            continue
         if not st.has(base + ".scale") or len(shape) != 2:
             raise SystemExit("%s: FP8 without a block scale (or not a matrix)" % name)
         if base.endswith(".attn.wo_a"):
@@ -133,7 +140,7 @@ def main() -> int:
             if i % 64 == 0:
                 print("  %d / %d %s" % (i, len(jobs), out), flush=True)
     tmp.replace(model / OUT)
-    print("%s: %d FP8 weights as BF16 (%.1f GB) -> %s" % (model.name, len(jobs), off / 1e9, OUT))
+    print("%s: %d FP8 weights as %s (%.2f GB) -> %s" % (model.name, len(jobs), "Q8_0" if a.q8 else "BF16", off / 1e9, OUT))
     return 0
 
 

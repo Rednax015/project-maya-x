@@ -266,10 +266,16 @@ def main() -> int:
     cfg = json.loads((model / "config.json").read_text())
     t = cfg["text_config"]
     q = cfg.get("quantization_config", {})
-    if q.get("quant_method") != "exl3":
+    if q.get("quant_method") not in ("exl3", "deepseek_v41_exl3"):
         raise SystemExit("%s: not an EXL3 model (quant_method %r)" % (model, q.get("quant_method")))
     st = SafeTensors(model)
-    dense = model / "maya-dense-bf16.safetensors"   # (fp8_dense.py: the FP8 dense weights as BF16, in their place)
+    # If the quant kept DSpark drafter (mtp.*) routed experts in raw FP8 (not EXL3), omit mtp.* from the pack so the
+    # engine runs the trunk cleanly without failing on unquantized drafter experts.
+    mtp_fp8 = any(k.startswith("mtp.") and ".ffn.experts." in k and v[1] == "F8_E4M3" for k, v in st.t.items())
+    if mtp_fp8:
+        for k in [k for k in st.t if k.startswith("mtp.")]:
+            del st.t[k]
+    dense = model / "maya-dense-bf16.safetensors"   # (fp8_dense.py: the FP8 dense weights as BF16/Q8_0, in their place)
     if dense.is_file():
         with dense.open("rb") as f:
             n = struct.unpack("<Q", f.read(8))[0]
@@ -278,6 +284,12 @@ def main() -> int:
             if k != "__metadata__":
                 a, b = v["data_offsets"]
                 st.t[k] = (dense.name, v["dtype"], tuple(v["shape"]), 8 + n + a, b - a)
+                if k.endswith(".weight"):
+                    st.t.pop(k[:-len(".weight")] + ".scale", None)
+                if ".attn.wo_a.slice.0.weight" in k:
+                    woa = k[:-len(".slice.0.weight")]
+                    st.t.pop(woa + ".weight", None)
+                    st.t.pop(woa + ".scale", None)
         if dense.name not in st.files:
             st.files.append(dense.name)
     # (an FP8 tensor the EXL3 set also has quantized is not the pack's: the Engram tables' shards from DeepSeek's repo
@@ -290,8 +302,6 @@ def main() -> int:
     if miss:
         raise SystemExit("missing tensors:\n  " + "\n  ".join(miss[:20]))
     apart = type_ordered(st)
-    if apart:
-        raise SystemExit(apart)
     out.mkdir(parents=True, exist_ok=True)
 
     with (out / "ds4.txt").open("w") as f:
@@ -326,6 +336,11 @@ def main() -> int:
     print("  chat template: %s%s" % (tpl, "" if tpl.parent == model else " (the repo has none)"))
     if vis:
         print(vis)
+    if apart:
+        print("  NOTE - type-ordered expert shards detected (%s): the engine reads them natively via per-piece offsets "
+              "(optional: run reorder.py on a non-symlink copy for better sequential NVMe locality)" % apart.split(":")[0])
+    if mtp_fp8:
+        print("  drafter (mtp.*): kept in raw FP8 in this quant - omitted from pack (engine runs trunk only)")
     if nk is not None:
         print("  exl3_k_map.json: every one of %d EXL3 matrices' K agrees" % nk)
     return 0

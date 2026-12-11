@@ -97,11 +97,15 @@ def copy_hashed(src, dst, base: int, a: int, nb: int, mv, hh):
         rem -= got
 
 
-def rewrite(path: pathlib.Path, man_dir: pathlib.Path | None = None) -> bool:
+def rewrite(path: pathlib.Path, man_dir: pathlib.Path | None = None, follow_symlinks: bool = False) -> bool:
     """Rewrite one shard in expert order if it needs it.  -> True rewritten, False left alone."""
     if not path.is_file():
         raise SystemExit("%s: no such file" % path)
-    path = path.resolve()                  # (a model folder of symlinks: rewrite what they point at, not the links)
+    if path.is_symlink() and not follow_symlinks:
+        raise SystemExit("%s: symlink to %s - refusing to rewrite in place (would mutate a Hugging Face cache blob "
+                         "whose name is its original SHA-256). Pass --follow-symlinks to override, or leave as-is "
+                         "(maya-ds4 reads type-ordered shards natively)" % (path, path.resolve()))
+    path = path.resolve()
     t0 = time.time()
     with path.open("rb") as f:
         n = struct.unpack("<Q", f.read(8))[0]
@@ -207,6 +211,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("shards", nargs="*", help="safetensors files to rewrite in place")
     ap.add_argument("--model", help="a model folder: rewrite the shards that hold type-ordered experts")
     ap.add_argument("--manifests", help="write <shard>.jsonl.gz there: each tensor's old / new offset and sha256")
+    ap.add_argument("--follow-symlinks", action="store_true",
+                    help="allow rewriting symlink targets in place (unsafe for shared Hugging Face cache blobs)")
     a = ap.parse_args(argv)
     if a.model and a.shards:
         ap.error("name shards or --model, not both")
@@ -217,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     man_dir = pathlib.Path(a.manifests).expanduser() if a.manifests else None
     n = 0
     for p in paths:
-        n += rewrite(p, man_dir)
+        n += rewrite(p, man_dir, follow_symlinks=a.follow_symlinks)
     print("%d shard%s rewritten" % (n, "" if n == 1 else "s"))
     return 0
 
