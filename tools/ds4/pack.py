@@ -269,10 +269,11 @@ def main() -> int:
     if q.get("quant_method") not in ("exl3", "deepseek_v41_exl3"):
         raise SystemExit("%s: not an EXL3 model (quant_method %r)" % (model, q.get("quant_method")))
     st = SafeTensors(model)
-    # If the quant kept DSpark drafter (mtp.*) routed experts in raw FP8 (not EXL3), omit mtp.* from the pack so the
-    # engine runs the trunk cleanly without failing on unquantized drafter experts.
-    mtp_fp8 = any(k.startswith("mtp.") and ".ffn.experts." in k and v[1] == "F8_E4M3" for k, v in st.t.items())
-    if mtp_fp8:
+    # If the quant kept DSpark drafter (mtp.*) routed experts in raw precision (FP4/I8/U8 or FP8, not EXL3 .trellis),
+    # omit mtp.* from the pack so the engine runs the trunk cleanly without failing on non-EXL3 drafter experts.
+    mtp_raw = any(k.startswith("mtp.") and ".ffn.experts." in k and k.endswith(".weight") and
+                  not st.has(k[:-len(".weight")] + ".trellis") for k in st.t)
+    if mtp_raw:
         for k in [k for k in st.t if k.startswith("mtp.")]:
             del st.t[k]
     dense = model / "maya-dense-bf16.safetensors"   # (fp8_dense.py: the FP8 dense weights as BF16/Q8_0, in their place)
@@ -339,8 +340,8 @@ def main() -> int:
     if apart:
         print("  NOTE - type-ordered expert shards detected (%s): the engine reads them natively via per-piece offsets "
               "(optional: run reorder.py on a non-symlink copy for better sequential NVMe locality)" % apart.split(":")[0])
-    if mtp_fp8:
-        print("  drafter (mtp.*): kept in raw FP8 in this quant - omitted from pack (engine runs trunk only)")
+    if mtp_raw:
+        print("  drafter (mtp.*): kept in raw FP8/FP4 in this quant - omitted from pack (engine runs trunk only)")
     if nk is not None:
         print("  exl3_k_map.json: every one of %d EXL3 matrices' K agrees" % nk)
     return 0

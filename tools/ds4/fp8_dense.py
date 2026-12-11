@@ -84,15 +84,16 @@ def main() -> int:
     t = json.loads((model / "config.json").read_text())["text_config"]
     groups = int(t.get("o_groups", 0))
     st = SafeTensors(model)
-    # If a quant left the DSpark drafter's routed experts in raw FP8 (no EXL3 drafter), skip all mtp.* tensors so we
-    # only convert the trunk's dense FP8 matrices (pack.py omits raw-FP8 mtp.* too).
-    mtp_fp8 = any(k.startswith("mtp.") and ".ffn.experts." in k and v[1] == "F8_E4M3" for k, v in st.t.items())
+    # If a quant left the DSpark drafter's routed experts unquantized (raw FP4/I8/U8 or FP8, no EXL3 .trellis), skip
+    # all mtp.* tensors so we only convert the trunk's dense FP8 matrices (pack.py omits raw mtp.* too).
+    mtp_raw = any(k.startswith("mtp.") and ".ffn.experts." in k and k.endswith(".weight") and
+                  not st.has(k[:-len(".weight")] + ".trellis") for k in st.t)
     jobs = []   # (out name, source name, row range or None)
     for name, (fn, dt, shape, off, nb) in st.t.items():
         if fn == OUT or dt != "F8_E4M3" or not name.endswith(".weight") or name.startswith("vision.") or \
                 ".engram.embed." in name:   # (the Engram tables: the engine reads them as they are)
             continue
-        if mtp_fp8 and name.startswith("mtp."):
+        if mtp_raw and name.startswith("mtp."):
             continue
         base = name[:-len(".weight")]
         if st.has(base + ".trellis"):   # (already quantized as EXL3; e.g. Engram shard 47/48 beside an EXL3 copy)
