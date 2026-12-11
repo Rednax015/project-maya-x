@@ -162,6 +162,12 @@ maya::ds4::KernelTypes kernel_types() {
     kt.expert = [](int t) { return gg::expert_type_ok(t); };
     kt.dense = [](int t) { return t != gg::kTypeMXFP4 && gg::iq::mv_supported(t); };
     kt.exl3_k2 = [](int k2) { return maya::kernels::exl3::k2_supported(k2, 2); };
+    kt.exl3_mixed_k2 = [](int k2) {
+        maya::kernels::exl3::ExpertLayout lay{};
+        lay.k2[0] = lay.k2[1] = lay.k2[2] = k2;
+        lay.cb = 2;
+        return maya::kernels::exl3::mixed_supported(lay);
+    };
     return kt;
 }
 

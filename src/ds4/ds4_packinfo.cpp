@@ -128,6 +128,7 @@ std::string k_name(int k2) {   // an EXL3 bitrate: K 1..8, or 1.5 / 2.5 / 3.5
 struct Role {
     std::string type;
     bool ok = false, found = false, exl3 = false;
+    int k2 = 0;
     uint64_t bytes = 0;
 };
 
@@ -165,6 +166,7 @@ struct Ctx {
         } else if (const Tensor* tr = d.get(pre + ".trellis")) {
             r.found = r.exl3 = true;
             r.ok = exl3_ok(pre, *tr, r.type);
+            if (tr->shape.size() == 3 && tr->shape[2] % 8 == 0) r.k2 = (int) (tr->shape[2] / 8);
             for (const char* s : {".trellis", ".suh", ".svh", ".mul1"})
                 if (const Tensor* x = d.get(pre + s)) r.bytes += x->bytes;
         }
@@ -182,6 +184,7 @@ struct Layer {
     bool gguf = false, exl3 = false, gate_up_differ = false;
     int missing = 0;            // experts with a matrix missing
     std::set<std::string> bad;  // types no kernel takes
+    std::set<int> exl3_k2s;     // distinct EXL3 k2 values across all routed roles in this layer
 };
 
 Layer layer_map(const Ctx& c, const std::string& label, const std::string& prefix, int n_exp, int k) {
@@ -203,8 +206,10 @@ Layer layer_map(const Ctx& c, const std::string& label, const std::string& prefi
         ++L.dn[dw.type];
         L.gate_up_differ = L.gate_up_differ || g.type != u.type;
         (g.exl3 ? L.exl3 : L.gguf) = true;
-        for (const Role* r : {&g, &u, &dw})
+        for (const Role* r : {&g, &u, &dw}) {
             if (!r->ok) L.bad.insert(r->type);
+            if (r->exl3 && r->k2 > 0) L.exl3_k2s.insert(r->k2);
+        }
     }
     return L;
 }
@@ -326,6 +331,10 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
                              " / " + types_text(L.dn) + ")");
         if (L.gguf && L.gate_up_differ) cannot.push_back("layer " + L.label + ": gate and up of different types");
         if (L.gguf && L.exl3) cannot.push_back("layer " + L.label + ": EXL3 and GGUF experts mixed in one layer");
+        if (L.exl3 && !L.gguf && (L.gu.size() > 1 || L.dn.size() > 1) && kt.exl3_mixed_k2 != nullptr)
+            for (int k2 : L.exl3_k2s)
+                if (!kt.exl3_mixed_k2(k2))
+                    no_kernel["mixed-K EXL3 routed experts in " + k_name(k2)].insert(L.label);
         for (const std::string& b : L.bad) no_kernel["routed experts in " + b].insert(L.label);
         for (const auto& [ty, n] : L.gu) by_type[ty] += 2LL * n;
         for (const auto& [ty, n] : L.dn) by_type[ty] += n;

@@ -930,17 +930,22 @@ struct Layer {
     x3::ExpertLayout lay;
     size_t blob = 0;                            // bytes of one expert's blob
     // a mixed-precision quant's layer (a K per expert and part): its experts in classes of one layout -
-    // class c: clay[c], cblob[c] bytes, its pieces where cpiece_src / cpiece_bytes say - every expert in VRAM, expert e
-    // in slot e at maddr[e] (d_maddr: the same on the device), class c's arena [mix.lo[c], mix.hi[c]); lay and blob are
-    // class 0's and the largest class's (staging)
+    // class c: clay[c], cblob[c] bytes, its pieces where cpiece_src / cpiece_bytes say; VRAM experts (slot s in
+    // [0, n_vram)) lie in their class's arena [mix.lo[c], mix.hi[c]) at maddr[s] (d_maddr: the same on the device;
+    // mslot_exp[s]: the expert in slot s), offloaded experts use chl[c] (RAM) or eoff[e] (file_experts); lay and blob
+    // are class 0's and the largest class's (staging)
     int n_cls = 1;
     std::vector<uint8_t> cls;                   // expert -> its class
     std::vector<std::array<size_t, 9>> esrc;    // expert -> its pieces' offsets in its region (part r, piece q: 3 r + q)
-    std::vector<uint8_t> esplit;                // expert -> 1: across two files (its region read piece by piece)
+    std::vector<std::array<uint64_t, 9>> eoff;  // expert -> absolute file offsets of its 9 pieces (in-place split reads)
+    std::vector<uint8_t> esplit;                // expert -> 1: across two files or far apart (read piece by piece)
+    std::vector<uint8_t> xfile;                 // expert -> 1: its pieces span multiple files
+    bool any_split = false;                     // true if any expert is type-ordered / differs in piece layout
     x3::ExpertLayout clay[x3::kMaxClasses];
     size_t cblob[x3::kMaxClasses] = {};
     size_t cpiece_src[x3::kMaxClasses][3][3] = {}, cpiece_bytes[x3::kMaxClasses][3][3] = {};
-    std::vector<uint8_t*> maddr;
+    std::vector<uint8_t*> maddr;                // VRAM slot s -> device blob address
+    std::vector<int> mslot_exp;                 // VRAM slot s -> expert id
     unsigned long long* d_maddr = nullptr;
     x3::MixedLayouts mix;
     int n_vram = 0;
@@ -970,7 +975,7 @@ struct Layer {
     struct Half {
         size_t trellis[3], suh[3], svh[3], bytes;
         int k[3], n[3];
-    } hl;
+    } hl, chl[x3::kMaxClasses];
     std::vector<std::array<uint8_t*, 4>> hh;     // expert -> its parts on the nodes
     // the expert cache: one VRAM slot and one set of host parts kept free, so an expert can move in while the one it
     // replaces moves out; heat is how much each expert was used lately (the profile's share to start with)
@@ -1942,7 +1947,11 @@ struct Model::Impl {
                 if (!os::in_ram(mx_mat(l, e, r), mx_part_bytes(l, r))) return false;
             return true;
         }
-        return !file_experts || os::in_ram(file_part(l, e), l.blob);
+        if (e < (int) l.esplit.size() && l.esplit[(size_t) e]) {
+            const int c = l.n_cls > 1 ? l.cls[(size_t) e] : 0;
+            return !file_experts || os::in_ram(file_part(l, e), l.n_cls > 1 ? l.cpiece_bytes[c][0][0] : l.piece_bytes[0][0]);
+        }
+        return !file_experts || os::in_ram(file_part(l, e), l.n_cls > 1 ? l.region_bytes[(size_t) e] : l.blob);
     }
     // MAYA_DS4_DISK_SKIP_AUTO=1 (with DISK_SKIP_W; experimental, off by default): DISK_SKIP_W only while the model is
     // cold - from a start until VRAM and the page cache hold what they can, and again after an idle that let the page
@@ -2699,6 +2708,15 @@ struct Model::Impl {
     static const Layer& member(const Layer& l, int m) { return m == 0 ? l : l.mates[(size_t) m - 1]; }
     // bytes of a VRAM slot of l's experts (a member's part of each, in a group)
     static size_t unit(const Layer& l) { return l.nm > 1 ? l.hblob : l.blob; }
+    static size_t expert_blob_bytes(const Layer& l, int e) {
+        return l.n_cls > 1 ? align256(l.cblob[l.cls[(size_t) e]]) : l.blob;
+    }
+    static double layer_experts_bytes(const Layer& l) {
+        if (l.n_cls <= 1) return (double) l.blob * l.n_exp;
+        double b = 0;
+        for (int e = 0; e < l.n_exp; ++e) b += (double) align256(l.cblob[l.cls[(size_t) e]]);
+        return b;
+    }
     // v1.1.18's prompt-path changes (the borrowed room and its chunk default, a short run's reads through the page cache,
     // the decode warm-up) by default on one GPU, where they were measured; on more as in v1.1.17 unless setting k
     // asks (1 on, 0 off)
@@ -3611,6 +3629,7 @@ struct Model::Impl {
             }
         };
         l.esrc.assign((size_t) l.n_exp, {});
+        l.eoff.assign((size_t) l.n_exp, {});
         l.esplit.assign((size_t) l.n_exp, 0);
         std::vector<Sig> sigs;
         std::vector<uint8_t> xfile((size_t) l.n_exp, 0);   // expert -> 1: its pieces in two files (not just far apart)
@@ -3655,7 +3674,9 @@ struct Model::Impl {
             uint64_t cut = 0;   // (an expert across two files: a region of its pieces back to back, read piece by piece)
             for (int r = 0; r < 3; ++r)
                 for (int q = 0; q < 3; ++q) {
-                    sg.src[r][q] = split ? cut : pk.get(E + parts[r] + pieces[q])->off - lo;
+                    const uint64_t poff = pk.get(E + parts[r] + pieces[q])->off;
+                    l.eoff[(size_t) e][(size_t) (r * 3 + q)] = poff;
+                    sg.src[r][q] = split ? cut : poff - lo;
                     cut += sg.bytes[r][q];
                     l.esrc[(size_t) e][(size_t) (r * 3 + q)] = sg.src[r][q];
                 }
@@ -3674,16 +3695,15 @@ struct Model::Impl {
             }
             l.cls[(size_t) e] = (uint8_t) c;
         }
+        l.xfile = std::move(xfile);
         l.n_cls = (int) sigs.size();
-        if (l.n_cls == 1)   // (one layout: the CPU lane reads every expert's pieces where expert 0's lie, in one file)
+        l.any_split = false;
+        for (int e = 0; e < l.n_exp; ++e)
+            if (l.esplit[(size_t) e] || l.esrc[(size_t) e] != l.esrc[0]) l.any_split = true;
+        if (l.n_cls == 1)
             for (int e = 0; e < l.n_exp; ++e)
-                if (l.esrc[(size_t) e] != l.esrc[0] || l.esplit[(size_t) e]) {
-                    err = P + std::to_string(e) +
-                          (xfile[(size_t) e]    ? ": split across files"
-                           : l.esplit[(size_t) e] ? ": its pieces are not together in their file (the shards' tensors "
-                                                    "ordered by type, not expert by expert?) - rewrite those shards "
-                                                    "with each expert's tensors back to back"
-                                                  : ": the pieces lie differently from expert 0's");
+                if (l.xfile[(size_t) e]) {
+                    err = P + std::to_string(e) + ": split across files";
                     return false;
                 }
         size_t bmax = 0;
@@ -3711,7 +3731,7 @@ struct Model::Impl {
             if (l.n_cls > 1 && !x3::mixed_supported(lay)) {
                 err = P + ": a mixed-precision layer's experts at K " + std::to_string(sg.k2[0] / 2.0) + " / " +
                       std::to_string(sg.k2[1] / 2.0) + " / " + std::to_string(sg.k2[2] / 2.0) +
-                      " - its kernels take K 1, 2, 3 or 4";
+                      " - its kernels take K 1..6";
                 return false;
             }
         }
@@ -3738,10 +3758,11 @@ struct Model::Impl {
     void repack(const Layer& l, int e, const uint8_t* region, uint8_t* blob) const {
         const int c = l.n_cls > 1 ? l.cls[(size_t) e] : 0;
         const x3::ExpertLayout& lay = l.n_cls > 1 ? l.clay[c] : l.lay;
+        const bool per_e = l.n_cls > 1 || l.any_split;
         for (int r = 0; r < 3; ++r) {
             const size_t dst[3] = {lay.trellis[r], lay.suh[r], lay.svh[r]};
             for (int q = 0; q < 3; ++q)
-                std::memcpy(blob + dst[q], region + (l.n_cls > 1 ? l.esrc[(size_t) e][(size_t) (r * 3 + q)] : l.piece_src[r][q]),
+                std::memcpy(blob + dst[q], region + (per_e ? l.esrc[(size_t) e][(size_t) (r * 3 + q)] : l.piece_src[r][q]),
                             l.n_cls > 1 ? l.cpiece_bytes[c][r][q] : l.piece_bytes[r][q]);
         }
     }
@@ -3757,29 +3778,40 @@ struct Model::Impl {
             }
         return true;
     }
-    // bytes of VRAM slot s of l, member x's part (a mixed layer: its expert's class's blob)
+    // bytes of VRAM slot s of l, member x's part (a mixed layer: the expert placed in slot s)
     static size_t slot_bytes(const Layer& l, const Layer& x, int s) {
-        return l.n_cls > 1 ? l.cblob[l.cls[(size_t) s]] : unit(x);
+        if (l.n_cls > 1) {
+            const int e = (size_t) s < l.mslot_exp.size() ? l.mslot_exp[(size_t) s] : s;
+            return l.cblob[l.cls[(size_t) e]];
+        }
+        return unit(x);
     }
 
     // the region of expert e -> its CPU-lane part X (columns [X n / NH, (X + 1) n / NH) of each matrix)
-    void repack_part(const Layer& l, const uint8_t* region, int X, uint8_t* dst) const {
+    void repack_part(const Layer& l, int e, const uint8_t* region, int X, uint8_t* dst) const {
         if (l.packed_host) {
             std::vector<uint8_t> blob(l.blob);
             // Packed host slots are restricted to a single expert layout class.
-            repack(l, 0, region, blob.data());
+            repack(l, e, region, blob.data());
             for (int m = 0; m < l.nm; ++m) blob_to_half(l, blob.data(), m, dst + (size_t) m * l.hblob);
             return;
         }
+        const int c = l.n_cls > 1 ? l.cls[(size_t) e] : 0;
+        const x3::ExpertLayout& lay = l.n_cls > 1 ? l.clay[c] : l.lay;
+        const Layer::Half& hl = l.n_cls > 1 ? l.chl[c] : l.hl;
+        const bool per_e = l.n_cls > 1 || l.any_split;
         for (int r = 0; r < 3; ++r) {
-            const size_t tile = (size_t) 16 * l.lay.k2[r];
-            const int k = l.hl.k[r], nt = l.hl.n[r] * NH / 16, nth = l.hl.n[r] / 16;
-            const uint8_t* tr = region + l.piece_src[r][0];
+            const size_t tile = (size_t) 16 * lay.k2[r];
+            const int k = hl.k[r], nt = hl.n[r] * NH / 16, nth = hl.n[r] / 16;
+            const size_t src0 = per_e ? l.esrc[(size_t) e][(size_t) (r * 3 + 0)] : l.piece_src[r][0];
+            const size_t src1 = per_e ? l.esrc[(size_t) e][(size_t) (r * 3 + 1)] : l.piece_src[r][1];
+            const size_t src2 = per_e ? l.esrc[(size_t) e][(size_t) (r * 3 + 2)] : l.piece_src[r][2];
+            const uint8_t* tr = region + src0;
             for (int sl = 0; sl < k / 16; ++sl)
-                std::memcpy(dst + l.hl.trellis[r] + (size_t) sl * nth * tile, tr + ((size_t) sl * nt + (size_t) X * nth) * tile,
+                std::memcpy(dst + hl.trellis[r] + (size_t) sl * nth * tile, tr + ((size_t) sl * nt + (size_t) X * nth) * tile,
                             (size_t) nth * tile);
-            std::memcpy(dst + l.hl.suh[r], region + l.piece_src[r][1], (size_t) k * 2);
-            std::memcpy(dst + l.hl.svh[r], region + l.piece_src[r][2] + (size_t) X * l.hl.n[r] * 2, (size_t) l.hl.n[r] * 2);
+            std::memcpy(dst + hl.suh[r], region + src1, (size_t) k * 2);
+            std::memcpy(dst + hl.svh[r], region + src2 + (size_t) X * hl.n[r] * 2, (size_t) hl.n[r] * 2);
         }
     }
 
@@ -4379,7 +4411,7 @@ struct Model::Impl {
             avail_sum += avail[gi];
         }
         double need_sum = (double) head_b;
-        for (const Layer& l : L) need_sum += (double) l.dense_bytes + (double) l.blob * l.n_exp;
+        for (const Layer& l : L) need_sum += (double) l.dense_bytes + layer_experts_bytes(l);
         {
             // contiguous layer ranges, each group's share of the total by its free memory
             size_t d = 0;
@@ -4391,7 +4423,7 @@ struct Model::Impl {
                 if (!l.mtp) order.push_back(&l);
             for (Layer* lp : order) {
                 Layer& l = *lp;
-                const double lb = (double) l.dense_bytes + (double) l.blob * l.n_exp;
+                const double lb = (double) l.dense_bytes + layer_experts_bytes(l);
                 if (cum + lb / 2 > target && d + 1 < groups.size()) {
                     ++d;
                     target += avail[d] / avail_sum * need_sum;
@@ -4414,11 +4446,11 @@ struct Model::Impl {
                     cap[(size_t) gi] = mn * nm;
                 }
                 for (const Layer& l : L)
-                    if (l.mtp) cap[0] -= (double) l.dense_bytes + (double) l.blob * l.n_exp;
+                    if (l.mtp) cap[0] -= (double) l.dense_bytes + layer_experts_bytes(l);
                 cap[(size_t) G - 1] -= (double) head_b;
                 std::vector<double> pe(NL + 1, 0.0), pd(NL + 1, 0.0);   // prefix sums: experts, dense
                 for (int il = 0; il < NL; ++il) {
-                    pe[(size_t) il + 1] = pe[(size_t) il] + (double) L[(size_t) il].blob * L[(size_t) il].n_exp;
+                    pe[(size_t) il + 1] = pe[(size_t) il] + layer_experts_bytes(L[(size_t) il]);
                     pd[(size_t) il + 1] = pd[(size_t) il] + (double) L[(size_t) il].dense_bytes;
                 }
                 auto cost = [&](int gi, int a, int b) {   // per-member streaming of layers [a, b) on group gi
@@ -5091,7 +5123,7 @@ struct Model::Impl {
                 CK(mem_info(&fr, &tot));
                 room += std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
             }
-            for (const Layer& l : L) all += (double) l.blob * l.n_exp;
+            for (const Layer& l : L) all += layer_experts_bytes(l);
             const double need = std::max(0.0, all - room - (double) helper_cap);   // (DS4_HELPER: its pool's)
             uint64_t avail = ram_room();
             const uint64_t hr_est = hr_host_estimate();   // (DS4_HELPER_RECENT: its stage and mirrors, pinned)
@@ -6220,10 +6252,31 @@ struct Model::Impl {
         if (NH == 1) {   // one part: the whole expert in exllamav3's layout, its pieces at hl's offsets
             const uint8_t* p = src != nullptr ? src : parts[0];
             if (l.nm == 1) {
-                for (int r = 0; r < 3; ++r)
-                    ok = ok && cp(dst + l.lay.trellis[r], p + l.hl.trellis[r], l.piece_bytes[r][0]) &&
-                         cp(dst + l.lay.suh[r], p + l.hl.suh[r], (size_t) l.hl.k[r] * 2) &&
-                         cp(dst + l.lay.svh[r], p + l.hl.svh[r], (size_t) l.hl.n[r] * 2);
+                if (l.n_cls > 1 || l.any_split) {
+                    const int c = l.n_cls > 1 ? l.cls[(size_t) e] : 0;
+                    const x3::ExpertLayout& lay = l.n_cls > 1 ? l.clay[c] : l.lay;
+                    const Layer::Half& hl = l.n_cls > 1 ? l.chl[c] : l.hl;
+                    const bool abs_off = src == nullptr && file_experts && e < (int) l.esplit.size() && l.esplit[(size_t) e];
+                    for (int r = 0; r < 3; ++r) {
+                        const size_t s0 = abs_off ? (size_t) l.eoff[(size_t) e][(size_t) (r * 3 + 0)]
+                                        : (src != nullptr || file_experts) ? l.esrc[(size_t) e][(size_t) (r * 3 + 0)]
+                                                                           : hl.trellis[r];
+                        const size_t s1 = abs_off ? (size_t) l.eoff[(size_t) e][(size_t) (r * 3 + 1)]
+                                        : (src != nullptr || file_experts) ? l.esrc[(size_t) e][(size_t) (r * 3 + 1)]
+                                                                           : hl.suh[r];
+                        const size_t s2 = abs_off ? (size_t) l.eoff[(size_t) e][(size_t) (r * 3 + 2)]
+                                        : (src != nullptr || file_experts) ? l.esrc[(size_t) e][(size_t) (r * 3 + 2)]
+                                                                           : hl.svh[r];
+                        ok = ok && cp(dst + lay.trellis[r], p + s0, l.n_cls > 1 ? l.cpiece_bytes[c][r][0] : l.piece_bytes[r][0]) &&
+                             cp(dst + lay.suh[r], p + s1, l.n_cls > 1 ? l.cpiece_bytes[c][r][1] : l.piece_bytes[r][1]) &&
+                             cp(dst + lay.svh[r], p + s2, l.n_cls > 1 ? l.cpiece_bytes[c][r][2] : l.piece_bytes[r][2]);
+                    }
+                } else {
+                    for (int r = 0; r < 3; ++r)
+                        ok = ok && cp(dst + l.lay.trellis[r], p + l.hl.trellis[r], l.piece_bytes[r][0]) &&
+                             cp(dst + l.lay.suh[r], p + l.hl.suh[r], (size_t) l.hl.k[r] * 2) &&
+                             cp(dst + l.lay.svh[r], p + l.hl.svh[r], (size_t) l.hl.n[r] * 2);
+                }
             } else {   // member m's part (its FFN columns [f0, f0 + fn)), cut as blob_to_half cuts a blob
                 const Layer& x = member(l, m);
                 const int f0 = x.ff0, fn = x.ffn;
@@ -6241,16 +6294,19 @@ struct Model::Impl {
                      cp(dst + x.hlay.svh[2], p + l.hl.svh[2], (size_t) D * 2);
             }
         } else if (l.nm == 1) {   // the full blob: each matrix's columns from the two parts side by side
+            const int c = l.n_cls > 1 ? l.cls[(size_t) e] : 0;
+            const x3::ExpertLayout& lay = l.n_cls > 1 ? l.clay[c] : l.lay;
+            const Layer::Half& hl = l.n_cls > 1 ? l.chl[c] : l.hl;
             for (int r = 0; r < 3; ++r) {
-                const size_t tile = (size_t) 16 * l.lay.k2[r];
-                const int k = l.hl.k[r], nh = l.hl.n[r];   // part: k x nh
+                const size_t tile = (size_t) 16 * lay.k2[r];
+                const int k = hl.k[r], nh = hl.n[r];   // part: k x nh
                 for (int X = 0; X < 2; ++X) {
-                    ok = ok && cp2(dst + l.lay.trellis[r] + (size_t) X * (nh / 16) * tile, (size_t) (2 * nh / 16) * tile,
-                                   parts[(size_t) X] + l.hl.trellis[r], (size_t) (nh / 16) * tile, (size_t) (nh / 16) * tile,
+                    ok = ok && cp2(dst + lay.trellis[r] + (size_t) X * (nh / 16) * tile, (size_t) (2 * nh / 16) * tile,
+                                   parts[(size_t) X] + hl.trellis[r], (size_t) (nh / 16) * tile, (size_t) (nh / 16) * tile,
                                    (size_t) (k / 16));
-                    ok = ok && cp(dst + l.lay.svh[r] + (size_t) X * nh * 2, parts[(size_t) X] + l.hl.svh[r], (size_t) nh * 2);
+                    ok = ok && cp(dst + lay.svh[r] + (size_t) X * nh * 2, parts[(size_t) X] + hl.svh[r], (size_t) nh * 2);
                 }
-                ok = ok && cp(dst + l.lay.suh[r], parts[0] + l.hl.suh[r], (size_t) k * 2);
+                ok = ok && cp(dst + lay.suh[r], parts[0] + hl.suh[r], (size_t) k * 2);
             }
         } else {   // member m (FFN columns [f0, f0 + fn)): gate / up from the parts holding them; down rows [f0, ..) of
                    // both parts' columns
@@ -6347,7 +6403,8 @@ struct Model::Impl {
                         continue;
                     }
                     if (x3_pool(l0, e) != nullptr) continue;   // (DS4_FLOW_HELPER: out of the pool, nothing to read)
-                    os::advise(pk.fds[(size_t) l0.region_file[(size_t) e]], l0.region_off[(size_t) e], l0.region_bytes[(size_t) e], true);
+                    if (e >= (int) l0.esplit.size() || !l0.esplit[(size_t) e])
+                        os::advise(pk.fds[(size_t) l0.region_file[(size_t) e]], l0.region_off[(size_t) e], l0.region_bytes[(size_t) e], true);
                     nb += (double) l0.region_bytes[(size_t) e];
                 }
             issued.push_back({q++, nb});
@@ -6393,6 +6450,7 @@ struct Model::Impl {
             return true;
         }
         if (l.lay.fmt == gg::kFmtMXFP4) return l.nm > 1 ? read_mx_part(l, e, mi, si) : read_mx(l, e, si);
+        if (e < (int) l.esplit.size() && l.esplit[(size_t) e]) return read_split(l, e, si);
         return pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], l.region_bytes[(size_t) e], si);
     }
     // (DS4_FLOW_HELPER_CHECK) an EXL3 item staged out of the pool against its file region repacked the same way
@@ -7150,7 +7208,8 @@ struct Model::Impl {
     // the experts [i0, i1) of a sorted set (blobs at wbase + i * stride; bounds b on the host, d_bounds on the device)
     // over the chunk's rows, in pieces of at most C rows, each added into acc in pick order
     bool run_set(Dev& d, Chunk& c, const Layer& l, const uint8_t* wbase, int wb0, size_t stride, const int* d_bounds,
-                 const int* b, int i0, int i1, int T, std::string& err) {
+                 const int* b, int i0, int i1, int T, std::string& err,
+                 const x3::ExpertLayout* override_lay = nullptr) {
         const int D = g.dim, FF = l.ffn;
         while (i0 < i1) {
             int j = i0 + 1;
@@ -7166,8 +7225,8 @@ struct Model::Impl {
 #endif
                 sa.wbase = wbase + (size_t) (i0 - wb0) * stride;   // (wbase: set member wb0's blob)
                 sa.stride = stride;
-                sa.lay = l.nm > 1 ? l.hlay : l.lay;
-                if (l.n_cls > 1 && wbase == l.vram_base) {   // (a mixed layer: its experts' own addresses, slot = expert)
+                sa.lay = override_lay != nullptr ? *override_lay : (l.nm > 1 ? l.hlay : l.lay);
+                if (override_lay == nullptr && l.n_cls > 1 && wbase == l.vram_base) {   // (a mixed layer's VRAM slots)
                     sa.mix = l.mix;
                     sa.eptr = l.d_maddr + i0;
                 }
@@ -7989,21 +8048,33 @@ struct Model::Impl {
                 room = std::max(0.0, room - std::min(capped, all) * nm);
                 for (double& v : own) v = std::min(v, capped);   // (DS4_TP_GGUF_UNEVEN's fit: the commit's share too)
             }
-            // a mixed-precision layer's experts first, every one of them (its kernels find each in its class's arena;
-            // such a quant runs on one GPU, so the group's one member)
-            for (Layer& l : L)
+            // a mixed-precision layer's experts: keep every one in VRAM when all of them fit; otherwise split hottest
+            // experts into per-class VRAM arenas and offload the rest to the CPU lane (RAM or mmap)
+            double mixed_total = 0;
+            bool has_mixed = false;
+            for (const Layer& l : L)
                 if (l.grp == (int) gi && l.n_cls > 1) {
-                    double b = 0;
-                    for (int e = 0; e < l.n_exp; ++e) b += (double) align256(l.cblob[l.cls[(size_t) e]]);
-                    if (b > mroom[0]) {
-                        err = "layer " + std::to_string(l.il) + "'s experts (" + std::to_string(b / 1e9) +
-                              " GB) do not fit the GPU's room left (" + std::to_string(mroom[0] / 1e9) +
-                              " GB): a mixed-precision quant keeps every expert in VRAM";
-                        return false;
-                    }
-                    mroom[0] -= b;
-                    l.n_vram = l.n_exp;
+                    has_mixed = true;
+                    for (int e = 0; e < l.n_exp; ++e) mixed_total += (double) align256(l.cblob[l.cls[(size_t) e]]);
                 }
+            const bool mixed_all_vram = has_mixed && mixed_total <= mroom[0];
+            if (mixed_all_vram) {
+                for (Layer& l : L)
+                    if (l.grp == (int) gi && l.n_cls > 1) {
+                        double b = 0;
+                        for (int e = 0; e < l.n_exp; ++e) b += (double) align256(l.cblob[l.cls[(size_t) e]]);
+                        mroom[0] -= b;
+                        l.n_vram = l.n_exp;
+                    }
+            }
+            const bool mixed_split = has_mixed && !mixed_all_vram;
+            auto mix_order = [&](const Layer& l) {
+                std::vector<int> ord((size_t) l.n_exp);
+                std::iota(ord.begin(), ord.end(), 0);
+                const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
+                std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return p[a] > p[b]; });
+                return ord;
+            };
             // the drafter's experts first (every draft uses its blocks) - a block is its member's alone (the lead's,
             // unless DS4_DRAFT_DEV names another), so it takes that member's room; the trunk's layers then what the
             // tightest member has left
@@ -8083,15 +8154,18 @@ struct Model::Impl {
             const double budget = *std::min_element(mslots.begin(), mslots.end());
             double want = 0, seen = 0;
             for (const Layer& l : L)
-                if (l.grp == (int) gi && !l.mtp && l.n_cls == 1 && !away(l.il)) {
-                    want += (double) ucount(l) * l.n_exp;
+                if (l.grp == (int) gi && !l.mtp && (l.n_cls == 1 || mixed_split) && !away(l.il)) {
+                    if (l.n_cls > 1)
+                        for (int e = 0; e < l.n_exp; ++e) want += (double) align256(l.cblob[l.cls[(size_t) e]]);
+                    else
+                        want += (double) ucount(l) * l.n_exp;
                     for (int e = 0; e < l.n_exp; ++e) seen += prof[(size_t) l.il * g.n_exp + e];
                 }
             // DS4_RECENT_FIT=2 (ds4_place.hpp): by the profile, each layer first its recent set, a static and the spare,
             // then the queue below with each slot priced at the static it adds (the split keeps recent_n + 1 of a
             // layer's slots for the cache); the floor over the budget, or no recent slots here: as at 1
             bool fitted = false;
-            if (recent_fit >= 2 && seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr && recent_n > 0 &&
+            if (!mixed_split && recent_fit >= 2 && seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr && recent_n > 0 &&
                 o.expert_cache && (!file_experts || (pk.gguf && ln_land)) &&
                 std::none_of(groups[gi].mem.begin(), groups[gi].mem.end(), x3_lends)) {
                 std::vector<place::QLayer> q;
@@ -8116,48 +8190,81 @@ struct Model::Impl {
                 // by the profile: the room to the experts that take the largest share of their layer's routes a byte
                 // (every layer routes as often; one whose routes spread wider gets more of the room) - each layer's
                 // shares smoothed a tenth toward even, so a layer the profile barely saw is not left without
-                std::vector<std::vector<double>> sh(L.size());
+                std::vector<std::vector<double>> sh(L.size()), ec(L.size());
                 using Top = std::pair<double, int>;   // (the next expert's share a byte, layer)
                 std::priority_queue<Top> pq;
                 for (Layer& l : L) {
-                    if (l.grp != (int) gi || l.mtp || l.n_cls > 1) continue;
+                    if (l.grp != (int) gi || l.mtp || (l.n_cls > 1 && !mixed_split)) continue;
                     l.n_vram = 0;
                     if (away(l.il)) continue;   // (the pool: another PC runs this layer)
                     const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                     double sum = 0;
                     for (int e = 0; e < l.n_exp; ++e) sum += p[e];
                     std::vector<double>& s = sh[(size_t) l.il];
-                    for (int e = 0; e < l.n_exp; ++e)
-                        s.push_back(0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp);
-                    std::sort(s.begin(), s.end(), std::greater<double>());
-                    pq.push({s[0] / ucount(l), l.il});
+                    std::vector<double>& c = ec[(size_t) l.il];
+                    if (l.n_cls > 1) {
+                        const std::vector<int> ord = mix_order(l);
+                        s.reserve((size_t) l.n_exp);
+                        c.reserve((size_t) l.n_exp);
+                        for (int e : ord) {
+                            s.push_back(0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp);
+                            c.push_back((double) align256(l.cblob[l.cls[(size_t) e]]));
+                        }
+                        pq.push({s[0] / c[0], l.il});
+                    } else {
+                        for (int e = 0; e < l.n_exp; ++e)
+                            s.push_back(0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp);
+                        std::sort(s.begin(), s.end(), std::greater<double>());
+                        pq.push({s[0] / ucount(l), l.il});
+                    }
                 }
                 double used = 0;
                 while (!pq.empty()) {
                     const int il = pq.top().second;
                     pq.pop();
                     Layer& l = L[(size_t) il];
-                    if (used + ucount(l) > budget) continue;   // (this layer's experts no longer fit; smaller ones may)
-                    used += ucount(l);
-                    if (++l.n_vram < l.n_exp) pq.push({sh[(size_t) il][(size_t) l.n_vram] / ucount(l), il});
+                    const double step_b = l.n_cls > 1 ? ec[(size_t) il][(size_t) l.n_vram] : ucount(l);
+                    if (used + step_b > budget) continue;   // (this layer's experts no longer fit; smaller ones may)
+                    used += step_b;
+                    if (++l.n_vram < l.n_exp) {
+                        const double next_b = l.n_cls > 1 ? ec[(size_t) il][(size_t) l.n_vram] : ucount(l);
+                        pq.push({sh[(size_t) il][(size_t) l.n_vram] / next_b, il});
+                    }
                 }
             } else {   // as even as the room goes: each layer the same share of its experts
                 const double frac = want > 0 ? std::min(1.0, budget / want) : 0.0;
-                for (Layer& l : L) {
-                    if (l.grp != (int) gi || l.mtp || l.n_cls > 1) continue;
-                    l.n_vram = away(l.il) ? 0 : std::min(l.n_exp, (int) std::floor(frac * l.n_exp));
-                    // never more than fits: the floor of each layer's share can still round up the total
-                    while (l.n_vram > 0 && (double) ucount(l) * l.n_vram > budget) --l.n_vram;
-                }
+                std::vector<std::vector<int>> ords(L.size());
                 double used = 0;
-                for (Layer& l : L)
-                    if (l.grp == (int) gi && !l.mtp && l.n_cls == 1) used += (double) ucount(l) * l.n_vram;
+                for (Layer& l : L) {
+                    if (l.grp != (int) gi || l.mtp || (l.n_cls > 1 && !mixed_split)) continue;
+                    if (l.n_cls > 1) {
+                        ords[(size_t) l.il] = mix_order(l);
+                        l.n_vram = 0;
+                        if (away(l.il)) continue;
+                        const int target = std::min(l.n_exp, (int) std::floor(frac * l.n_exp));
+                        for (int i = 0; i < target; ++i) {
+                            const double eb = (double) align256(l.cblob[l.cls[(size_t) ords[(size_t) l.il][(size_t) i]]]);
+                            if (used + eb > budget) break;
+                            used += eb;
+                            ++l.n_vram;
+                        }
+                    } else {
+                        l.n_vram = away(l.il) ? 0 : std::min(l.n_exp, (int) std::floor(frac * l.n_exp));
+                        // never more than fits: the floor of each layer's share can still round up the total
+                        while (l.n_vram > 0 && used + (double) ucount(l) * l.n_vram > budget) --l.n_vram;
+                        used += (double) ucount(l) * l.n_vram;
+                    }
+                }
                 // what the floors left: whole experts, layer by layer
                 for (Layer& l : L) {
-                    if (l.grp != (int) gi || l.mtp || l.n_cls > 1 || away(l.il)) continue;
-                    while (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
+                    if (l.grp != (int) gi || l.mtp || (l.n_cls > 1 && !mixed_split) || away(l.il)) continue;
+                    while (l.n_vram < l.n_exp) {
+                        const double eb = l.n_cls > 1
+                                              ? (double) align256(l.cblob[l.cls[(size_t) ords[(size_t) l.il][(size_t) l.n_vram]]])
+                                              : (double) ucount(l);
+                        if (used + eb > budget) break;
                         ++l.n_vram;
-                        used += (double) ucount(l);
+                        used += eb;
                     }
                 }
             }
@@ -8357,17 +8464,31 @@ struct Model::Impl {
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return p[a] > p[b]; });
             l.slot.assign((size_t) l.n_exp, -1);
             l.host.assign((size_t) l.n_exp, nullptr);
-            if (l.n_cls > 1) {   // every expert in VRAM, slot e = expert e, class c's experts in its own arena
+            if (l.n_cls > 1) {   // hottest n_vram experts in per-class VRAM arenas, rest on CPU lane (RAM or mmap)
                 Dev& d = devs[(size_t) l.dev];
                 cudaSetDevice(d.id);
-                l.n_slots = l.n_vram = l.n_main = l.pv_n = l.n_exp;
+                l.n_vram = std::max(0, std::min(l.n_vram, l.n_exp));
+                l.n_slots = l.n_main = l.pv_n = l.n_vram;
                 l.spare_vram = -1;
-                l.maddr.assign((size_t) l.n_exp, nullptr);
+                l.rc_n = 0;
+                l.mslot_exp.resize((size_t) l.n_vram);
+                l.maddr.assign((size_t) l.n_vram, nullptr);
+                for (int i = 0; i < l.n_vram; ++i) {
+                    const int e = order[(size_t) i];
+                    l.slot[(size_t) e] = i;
+                    l.mslot_exp[(size_t) i] = e;
+                }
                 l.mix = x3::MixedLayouts{};
                 l.mix.n = l.n_cls;
                 for (int c = 0; c < l.n_cls; ++c) {
                     int n = 0;
-                    for (uint8_t x : l.cls) n += x == c;
+                    for (int e = 0; e < l.n_exp; ++e)
+                        if (l.slot[(size_t) e] >= 0 && l.cls[(size_t) e] == c) ++n;
+                    l.mix.lay[c] = l.clay[c];
+                    if (n == 0) {
+                        l.mix.lo[c] = l.mix.hi[c] = 0;
+                        continue;
+                    }
                     const size_t step = align256(l.cblob[c]);
                     void* v = nullptr;
                     if (!arena_alloc(d, v, (size_t) n * step,
@@ -8378,34 +8499,103 @@ struct Model::Impl {
                     d.experts += (size_t) n * step;
                     int i = 0;
                     for (int e = 0; e < l.n_exp; ++e)
-                        if (l.cls[(size_t) e] == c) l.maddr[(size_t) e] = (uint8_t*) v + (size_t) (i++) * step;
+                        if (l.slot[(size_t) e] >= 0 && l.cls[(size_t) e] == c)
+                            l.maddr[(size_t) l.slot[(size_t) e]] = (uint8_t*) v + (size_t) (i++) * step;
                     l.mix.lo[c] = (unsigned long long) v;
                     l.mix.hi[c] = (unsigned long long) v + (size_t) n * step;
-                    l.mix.lay[c] = l.clay[c];
                 }
-                if (l.vram_base == nullptr) l.vram_base = l.maddr[0];
-                for (int e = 0; e < l.n_exp; ++e) l.slot[(size_t) e] = e;
-                std::vector<unsigned long long> tab((size_t) l.n_exp);
-                for (int e = 0; e < l.n_exp; ++e) tab[(size_t) e] = (unsigned long long) l.maddr[(size_t) e];
-                if (!dalloc(d, l.d_maddr, (size_t) l.n_exp, err)) return false;
-                CK(cudaMemcpy(l.d_maddr, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice));
-                CK(cudaMemcpy(l.vram_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice));
+                l.vram_base = l.n_vram > 0 ? l.maddr[0] : nullptr;
+                std::vector<unsigned long long> vtab((size_t) l.n_exp, 0ull);
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] >= 0) vtab[(size_t) e] = (unsigned long long) l.maddr[(size_t) l.slot[(size_t) e]];
+                CK(cudaMemcpy(l.vram_tab, vtab.data(), vtab.size() * 8, cudaMemcpyHostToDevice));
+                if (l.n_vram > 0) {
+                    std::vector<unsigned long long> stab((size_t) l.n_vram);
+                    for (int s = 0; s < l.n_vram; ++s) stab[(size_t) s] = (unsigned long long) l.maddr[(size_t) s];
+                    if (!dalloc(d, l.d_maddr, (size_t) l.n_vram, err)) return false;
+                    CK(cudaMemcpy(l.d_maddr, stab.data(), stab.size() * 8, cudaMemcpyHostToDevice));
+                }
                 l.heat.assign((size_t) l.n_exp, 0.0f);
+                {
+                    double sum = 0;
+                    for (int e = 0; e < l.n_exp; ++e) sum += p[e];
+                    const double sc = sum > 0 ? 512.0 / sum : 0.0;
+                    for (int e = 0; e < l.n_exp; ++e) l.heat[(size_t) e] = (float) (p[e] * sc);
+                }
+                // per-class CPU-lane layouts (used for RAM copies and k/n dims on file_experts)
+                for (int c = 0; c < l.n_cls; ++c) {
+                    size_t off = 0;
+                    for (int r = 0; r < 3; ++r) {
+                        const int k = r < 2 ? g.dim : g.ff, nf = r < 2 ? g.ff : g.dim, n = nf / NH;
+                        l.chl[c].k[r] = k;
+                        l.chl[c].n[r] = n;
+                        l.chl[c].trellis[r] = off;
+                        off += align256((size_t) (k / 16) * (n / 16) * 16 * l.clay[c].k2[r]);
+                        l.chl[c].suh[r] = off;
+                        off += align256((size_t) k * 2);
+                        l.chl[c].svh[r] = off;
+                        off += align256((size_t) n * 2);
+                    }
+                    l.chl[c].bytes = off;
+                }
+                l.hl = l.chl[0];
                 l.hh.assign((size_t) l.n_exp, {nullptr, nullptr, nullptr, nullptr});
+                const int n_host = l.n_exp - l.n_vram;
+                if (n_host > 0) {
+                    if (file_experts) {
+                        for (int e = 0; e < l.n_exp; ++e) {
+                            if (l.slot[(size_t) e] >= 0) continue;
+                            if (e < (int) l.xfile.size() && l.xfile[(size_t) e]) {
+                                err = l.name + "ffn.experts." + std::to_string(e) +
+                                      ": split across multiple files - cannot use --mmap-experts (run tools/ds4/reorder.py or --mmap-experts off)";
+                                return false;
+                            }
+                            if (pk.map(l.region_file[(size_t) e]) == nullptr) {
+                                err = "mapping " + pk.files[(size_t) l.region_file[(size_t) e]] + " failed";
+                                return false;
+                            }
+                            const bool abs_off = e < (int) l.esplit.size() && l.esplit[(size_t) e];
+                            l.hh[(size_t) e][0] = abs_off ? pk.maps[(size_t) l.region_file[(size_t) e]].first : file_part(l, e);
+                            l.host[(size_t) e] = l.hh[(size_t) e][0];
+                        }
+                    } else {
+                        size_t bytes = 0;
+                        for (int e = 0; e < l.n_exp; ++e)
+                            if (l.slot[(size_t) e] < 0) bytes += l.chl[l.cls[(size_t) e]].bytes;
+                        for (int X = 0; X < NH; ++X) {
+                            void* m = node_map(bytes, X, NH);
+                            if (m == nullptr) {
+                                err = "host memory for layer " + std::to_string(l.il) + "'s " + std::to_string(n_host) +
+                                      " CPU experts (" + std::to_string(bytes >> 20) + " MiB on node " + std::to_string(X) + ")";
+                                return false;
+                            }
+                            host_maps.emplace_back(m, bytes);
+                            size_t pos = 0;
+                            for (int e = 0; e < l.n_exp; ++e)
+                                if (l.slot[(size_t) e] < 0) {
+                                    l.hh[(size_t) e][(size_t) X] = (uint8_t*) m + pos;
+                                    pos += l.chl[l.cls[(size_t) e]].bytes;
+                                }
+                        }
+                        for (int e = 0; e < l.n_exp; ++e)
+                            if (l.slot[(size_t) e] < 0) l.host[(size_t) e] = l.hh[(size_t) e][0];
+                    }
+                }
                 l.vm.assign((size_t) l.n_exp, {});
-                for (int e = 0; e < l.n_exp; ++e) set_vm(l, e, e);
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] >= 0) set_vm(l, e, l.slot[(size_t) e]);
                 if (!halloc(l.tab_pin, (size_t) 2 * l.nm, err)) return false;
                 if (o.verbose) {
                     double gb = 0;
                     for (int c = 0; c < l.n_cls; ++c) gb += (double) (l.mix.hi[c] - l.mix.lo[c]) / 1e9;
-                    std::fprintf(stderr, "ds4: %s %d experts in VRAM in %d class arenas (%.2f GB)\n", l.name.c_str(),
-                                 l.n_exp, l.n_cls, gb);
+                    std::fprintf(stderr, "ds4: %s %d/%d experts in VRAM in %d class arenas (%.2f GB)%s\n", l.name.c_str(),
+                                 l.n_vram, l.n_exp, l.n_cls, gb, n_host > 0 ? (file_experts ? " + mmap" : " + RAM") : "");
                 }
                 continue;
             }
             // a layer with experts on both sides keeps one VRAM slot free for the cache's swaps
             l.n_slots = std::min(l.n_vram, l.n_exp);
-            if (o.expert_cache && l.n_slots >= 2 && l.n_slots < l.n_exp) {   // (every expert fits: nothing to swap)
+            if (o.expert_cache && !(file_experts && l.any_split) && l.n_slots >= 2 && l.n_slots < l.n_exp) {   // (every expert fits: nothing to swap)
                 int r = recent_n > 0 && !l.mtp && (!file_experts || (pk.gguf && ln_land)) &&
                                 l.n_slots - 1 - recent_n >= 1 ? recent_n : 0;
                 // (DS4_RECENT_FIT: a layer too small for the whole set keeps as many as leave a static and the spare -
@@ -8539,7 +8729,8 @@ struct Model::Impl {
                     }
                 for (int e = 0; e < l.n_exp; ++e)
                     if (l.slot[(size_t) e] < 0) {
-                        l.hh[(size_t) e][0] = file_part(l, e);
+                        const bool abs_off = e < (int) l.esplit.size() && l.esplit[(size_t) e];
+                        l.hh[(size_t) e][0] = abs_off ? pk.maps[(size_t) l.region_file[(size_t) e]].first : file_part(l, e);
                         l.host[(size_t) e] = l.hh[(size_t) e][0];
                     }
             } else if (n_host > 0) {
@@ -10010,10 +10201,10 @@ struct Model::Impl {
                             failed.store(true);
                             break;
                         }
-                        if (drop_cache)
+                        if (drop_cache && (e >= (int) l.esplit.size() || !l.esplit[(size_t) e]))
                             os::advise(pk.fds[(size_t) l.region_file[(size_t) e]], l.region_off[(size_t) e], l.region_bytes[(size_t) e], false);
                     } else if (!file_experts) {
-                        for (int X = 0; X < NH; ++X) repack_part(l, region.data(), X, l.hh[(size_t) e][(size_t) X]);
+                        for (int X = 0; X < NH; ++X) repack_part(l, e, region.data(), X, l.hh[(size_t) e][(size_t) X]);
                         // copied into RAM: the pages are dead.  In place (file_experts) the CPU lane's experts *are*
                         // the cache, and only the VRAM ones' pages go, as they already did.
                         if (drop_cache && (e >= (int) l.esplit.size() || !l.esplit[(size_t) e]))
@@ -10095,7 +10286,12 @@ struct Model::Impl {
         size_t hb_ = 0;
         for (const Layer& l : L) {
             nh += l.n_exp - l.n_vram;
-            hb_ += (size_t) (l.n_exp - l.n_vram) * l.blob;
+            if (l.n_cls > 1) {
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] < 0) hb_ += expert_blob_bytes(l, e);
+            } else {
+                hb_ += (size_t) (l.n_exp - l.n_vram) * l.blob;
+            }
         }
         char line[200];
         if (copy_mode)
@@ -12342,12 +12538,34 @@ struct Model::Impl {
         auto part = [&](int e, int X, int r) {
             const uint8_t* b = l.hh[(size_t) e][(size_t) X];
             kc::Exl3Part p;
-            p.trellis = (const uint32_t*) (b + l.hl.trellis[r]);
-            p.suh = (const uint16_t*) (b + l.hl.suh[r]);
-            p.svh = (const uint16_t*) (b + l.hl.svh[r]);
-            p.k = l.hl.k[r];
-            p.n = l.hl.n[r];
-            p.k2 = l.lay.k2[r];
+            if (l.n_cls > 1 || (file_experts && l.any_split)) {
+                const int c = l.n_cls > 1 ? l.cls[(size_t) e] : 0;
+                const Layer::Half& hl = l.n_cls > 1 ? l.chl[c] : l.hl;
+                const x3::ExpertLayout& lay = l.n_cls > 1 ? l.clay[c] : l.lay;
+                if (file_experts) {
+                    const bool abs_off = e < (int) l.esplit.size() && l.esplit[(size_t) e];
+                    const size_t t_off = abs_off ? (size_t) l.eoff[(size_t) e][(size_t) (r * 3 + 0)] : l.esrc[(size_t) e][(size_t) (r * 3 + 0)];
+                    const size_t u_off = abs_off ? (size_t) l.eoff[(size_t) e][(size_t) (r * 3 + 1)] : l.esrc[(size_t) e][(size_t) (r * 3 + 1)];
+                    const size_t v_off = abs_off ? (size_t) l.eoff[(size_t) e][(size_t) (r * 3 + 2)] : l.esrc[(size_t) e][(size_t) (r * 3 + 2)];
+                    p.trellis = (const uint32_t*) (b + t_off);
+                    p.suh = (const uint16_t*) (b + u_off);
+                    p.svh = (const uint16_t*) (b + v_off);
+                } else {
+                    p.trellis = (const uint32_t*) (b + hl.trellis[r]);
+                    p.suh = (const uint16_t*) (b + hl.suh[r]);
+                    p.svh = (const uint16_t*) (b + hl.svh[r]);
+                }
+                p.k = hl.k[r];
+                p.n = hl.n[r];
+                p.k2 = lay.k2[r];
+            } else {
+                p.trellis = (const uint32_t*) (b + l.hl.trellis[r]);
+                p.suh = (const uint16_t*) (b + l.hl.suh[r]);
+                p.svh = (const uint16_t*) (b + l.hl.svh[r]);
+                p.k = l.hl.k[r];
+                p.n = l.hl.n[r];
+                p.k2 = l.lay.k2[r];
+            }
             return p;
         };
         auto nodes = [&](int n, const std::function<void(int)>* f, int ph) { run_nodes(n, f, ph); };
@@ -12633,7 +12851,7 @@ struct Model::Impl {
                                  std::memcmp(actual.data() + l.lay.svh[r], blob.data() + l.lay.svh[r], l.piece_bytes[r][2]) == 0;
                     } else {
                         for (int X = 0; X < NH; ++X) {
-                            repack_part(l, reg.data(), X, part.data());
+                            repack_part(l, e, reg.data(), X, part.data());
                             for (int r = 0; r < 3; ++r) {
                                 const size_t tb = (size_t) (l.hl.k[r] / 16) * (l.hl.n[r] / 16) * 16 * l.lay.k2[r];
                                 ok = ok && std::memcmp(part.data() + l.hl.trellis[r], l.spare_host[(size_t) X] + l.hl.trellis[r], tb) == 0 &&
@@ -13537,8 +13755,16 @@ struct Model::Impl {
                     }
                     if (n.lay.fmt == gg::kFmtMXFP4)
                         for (int q = 0; q < 3; ++q) pf_want.push_back({mx_mat(n, e, q), mx_part_bytes(n, q)});
-                    else if (!(e < (int) n.esplit.size() && n.esplit[(size_t) e]))   // (EXL3: its file region; one
-                        pf_want.push_back({file_part(n, e), n.region_bytes[(size_t) e]});   //  across two files: none)
+                    else if (e < (int) n.esplit.size() && n.esplit[(size_t) e]) {
+                        if (e < (int) n.xfile.size() && !n.xfile[(size_t) e]) {
+                            const int c = n.n_cls > 1 ? n.cls[(size_t) e] : 0;
+                            for (int r = 0; r < 3; ++r)
+                                for (int q = 0; q < 3; ++q)
+                                    pf_want.push_back({pk.at(n.region_file[(size_t) e], n.eoff[(size_t) e][(size_t) (r * 3 + q)]),
+                                                       n.n_cls > 1 ? n.cpiece_bytes[c][r][q] : n.piece_bytes[r][q]});
+                        }
+                    } else
+                        pf_want.push_back({file_part(n, e), n.region_bytes[(size_t) e]});
                     ip_note_expert(n, e);   // (the Windows trimmer: prefetched pages enter this process's working set)
                 }
         }
@@ -13567,7 +13793,15 @@ struct Model::Impl {
         if (!ip_on.load(std::memory_order_relaxed) || !file_read(l, e)) return;
         if (l.lay.fmt == gg::kFmtMXFP4)
             for (int r = 0; r < 3; ++r) ip_note(mx_mat(l, e, r), mx_part_bytes(l, r));
-        else if ((size_t) e < l.region_file.size())
+        else if (e < (int) l.esplit.size() && l.esplit[(size_t) e]) {
+            if (e < (int) l.xfile.size() && !l.xfile[(size_t) e]) {
+                const int c = l.n_cls > 1 ? l.cls[(size_t) e] : 0;
+                for (int r = 0; r < 3; ++r)
+                    for (int q = 0; q < 3; ++q)
+                        ip_note(pk.at(l.region_file[(size_t) e], l.eoff[(size_t) e][(size_t) (r * 3 + q)]),
+                                l.n_cls > 1 ? l.cpiece_bytes[c][r][q] : l.piece_bytes[r][q]);
+            }
+        } else if ((size_t) e < l.region_file.size())
             ip_note(pk.at(l.region_file[(size_t) e], l.region_off[(size_t) e]), l.region_bytes[(size_t) e]);
     }
     // (the ring's oldest note, dropped without demotion: its count kept true)
@@ -19746,9 +19980,19 @@ struct Model::Impl {
             const int half = (int) (S.kp % P);
             CK(cudaStreamWaitEvent(s, c.filled[half], 0));
             const int v0 = L0.pv_n + bt.j0;
-            if (!run_set(d, c, l, c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride, v0, c.ring_stride, c.bounds,
-                         b.data(), v0, v0 + bt.n, T, err))
+            uint8_t* rbase = c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride;
+            if (l.n_cls > 1) {
+                for (int p0 = 0; p0 < bt.n;) {
+                    const int cls = l.cls[(size_t) L0.host_list[(size_t) (bt.j0 + p0)]];
+                    int p1 = p0 + 1;
+                    while (p1 < bt.n && l.cls[(size_t) L0.host_list[(size_t) (bt.j0 + p1)]] == cls) ++p1;
+                    if (!run_set(d, c, l, rbase, v0, c.ring_stride, c.bounds, b.data(), v0 + p0, v0 + p1, T, err, &l.clay[cls]))
+                        return false;
+                    p0 = p1;
+                }
+            } else if (!run_set(d, c, l, rbase, v0, c.ring_stride, c.bounds, b.data(), v0, v0 + bt.n, T, err)) {
                 return false;
+            }
             CK(cudaEventRecord(c.freed[half], s));
             ++S.kp;
             if (!copy_ahead(d, c, S, di, err)) return false;
@@ -25358,9 +25602,17 @@ Model::Tiers Model::tiers() const {
     for (const Layer& l : m.L) {
         if (l.mtp) continue;
         t.vram += l.n_vram;
-        t.vram_gb += (double) l.n_vram * (double) l.blob / 1e9;
         t.cpu += l.n_exp - l.n_vram;
-        cb += (double) (l.n_exp - l.n_vram) * (double) l.blob;
+        if (l.n_cls > 1) {
+            for (int e = 0; e < l.n_exp; ++e) {
+                const double eb = (double) Impl::expert_blob_bytes(l, e);
+                if (l.slot[(size_t) e] >= 0) t.vram_gb += eb / 1e9;
+                else cb += eb;
+            }
+        } else {
+            t.vram_gb += (double) l.n_vram * (double) l.blob / 1e9;
+            cb += (double) (l.n_exp - l.n_vram) * (double) l.blob;
+        }
     }
     t.cpu_blob = t.cpu > 0 ? cb / t.cpu : 0;
     // in RAM: the copies (copy_experts / the RAM tier); in place, the read-ahead's share of the page cache; not in

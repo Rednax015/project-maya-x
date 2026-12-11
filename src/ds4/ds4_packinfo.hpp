@@ -16,6 +16,7 @@ struct KernelTypes {
     bool (*expert)(int type) = nullptr;
     bool (*dense)(int type) = nullptr;
     bool (*exl3_k2)(int k2) = nullptr;
+    bool (*exl3_mixed_k2)(int k2) = nullptr;
 };
 
 /// The pack's report on `out`: its type map (layer x role) with an expert's and a token's bytes, where its parts go
